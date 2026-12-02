@@ -41,6 +41,7 @@ var liveMigrationStepOwners = map[gardencorev1beta1.ConditionType]v1beta1helper.
 	gardencorev1beta1.ShootLiveMigrationDestinationKubeAPIServerReady:              v1beta1helper.LiveMigrationRoleDestination,
 	gardencorev1beta1.ShootLiveMigrationMigrateSourceSeedComponents:                v1beta1helper.LiveMigrationRoleSource,
 	gardencorev1beta1.ShootLiveMigrationEtcdMigrationComplete:                      v1beta1helper.LiveMigrationRoleDestination,
+	gardencorev1beta1.ShootLiveMigrationSourceKubeAPIServerDeleted:                 v1beta1helper.LiveMigrationRoleSource,
 	gardencorev1beta1.ShootLiveMigrationMigrationCompleted:                         v1beta1helper.LiveMigrationRoleDestination,
 	gardencorev1beta1.ShootLiveMigrationSourceSeedFinalTeardown:                    v1beta1helper.LiveMigrationRoleSource,
 }
@@ -55,6 +56,7 @@ var liveMigrationConditionOrder = []gardencorev1beta1.ConditionType{
 	gardencorev1beta1.ShootLiveMigrationDestinationKubeAPIServerReady,
 	gardencorev1beta1.ShootLiveMigrationMigrateSourceSeedComponents,
 	gardencorev1beta1.ShootLiveMigrationEtcdMigrationComplete,
+	gardencorev1beta1.ShootLiveMigrationSourceKubeAPIServerDeleted,
 	gardencorev1beta1.ShootLiveMigrationMigrationCompleted,
 	gardencorev1beta1.ShootLiveMigrationSourceSeedFinalTeardown,
 }
@@ -146,10 +148,16 @@ func (r *Reconciler) runLiveMigrateShootFlow(ctx context.Context, o *operation.O
 			Dependencies: flow.NewTaskIDs(sourceSeedComponentsMigrated),
 		})
 
+		sourceKubeAPIServerDeleted = g.Add(flow.Task{
+			Name:         "Deleting source kube-apiserver to force worker nodes to reconnect to destination",
+			Fn:           r.executeStepOrWait(botanist, role, gardencorev1beta1.ShootLiveMigrationSourceKubeAPIServerDeleted, deleteSourceKubeAPIServerTaskGroup(botanist)),
+			Dependencies: flow.NewTaskIDs(etcdMigrationComplete),
+		})
+
 		migrationCompleted = g.Add(flow.Task{
 			Name:         "Completing live migration",
 			Fn:           r.executeStepOrWait(botanist, role, gardencorev1beta1.ShootLiveMigrationMigrationCompleted, destinationCompletionTaskGroup(botanist)),
-			Dependencies: flow.NewTaskIDs(etcdMigrationComplete),
+			Dependencies: flow.NewTaskIDs(sourceKubeAPIServerDeleted),
 		})
 
 		_ = g.Add(flow.Task{
@@ -607,6 +615,30 @@ func etcdMigrationCompleteTaskGroup(b *botanistpkg.Botanist) flow.TaskGroup {
 		Fn:           b.SnapshotEtcd,
 		SkipIf:       v1beta1helper.GetBackupConfigForShoot(b.Shoot.GetInfo(), b.GetSeed()) == nil,
 		Dependencies: flow.NewTaskIDs(waitUntilEtcdReadyAfterCleanup),
+	})
+
+	return g
+}
+
+// taskGroupDeleteSourceKubeAPIServer is a flow.TaskID for a logical flow.TaskGroup.
+const taskGroupDeleteSourceKubeAPIServer flow.TaskID = "TaskGroupDeleteSourceKubeAPIServer"
+
+// deleteSourceKubeAPIServerTaskGroup returns the flow.TaskGroup that deletes the source
+// kube-apiserver deployment. Removing the pod forces worker nodes' open TCP connections to
+// close, causing GNA to reconnect to the destination kube-apiserver before the OSC wait in
+// the destination completion step.
+func deleteSourceKubeAPIServerTaskGroup(b *botanistpkg.Botanist) flow.TaskGroup {
+	g := flow.NewTaskGroup(taskGroupDeleteSourceKubeAPIServer).
+		SkipIf(v1beta1helper.GetLiveMigrationCondition(b.Shoot.GetInfo(), gardencorev1beta1.ShootLiveMigrationMigrationCompleted) != nil)
+
+	deleteKubeAPIServer := g.Add(flow.Task{
+		Name: "Deleting source kube-apiserver",
+		Fn:   flow.TaskFn(b.DeleteKubeAPIServer).RetryUntilTimeout(defaultInterval, defaultTimeout),
+	})
+	_ = g.Add(flow.Task{
+		Name:         "Waiting until source kube-apiserver has been deleted",
+		Fn:           b.Shoot.Components.ControlPlane.KubeAPIServer.WaitCleanup,
+		Dependencies: flow.NewTaskIDs(deleteKubeAPIServer),
 	})
 
 	return g
